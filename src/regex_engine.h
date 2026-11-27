@@ -2,7 +2,7 @@
 #define CRG_REGEX_ENGINE_H
 
 #include <stdbool.h>
-#include <stddef>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -11,19 +11,21 @@ extern "C" {
 
 #define CRG_REGEX_ERROR_SIZE 128
 
+typedef struct RegexRange {
+    uint32_t lo;
+    uint32_t hi;
+} RegexRange;
+
 typedef struct {
     struct RegexNode *nodes;
     size_t node_count;
     size_t node_capacity;
+    RegexRange *ranges;
+    size_t range_count;
+    size_t range_capacity;
     size_t start;
     bool ignore_case;
     char error[CRG_REGEX_ERROR_SIZE];
-
-    /* Cached, on-the-fly DFA state table. */
-    struct RegexDfaState *dfa_states;
-    size_t dfa_count;
-    size_t dfa_capacity;
-    uint64_t cache_generation;
 } Regex;
 
 typedef struct {

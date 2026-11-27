@@ -1,32 +1,28 @@
 #include "regex_engine.h"
 
 #include <ctype.h>
-#include <stdint.h>
+#include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
+#include <wctype.h>
 
 #define NIL SIZE_MAX
-#define DFA_INITIAL_STATES 32
-#define DFA_MAX_STATES 65536
 
-typedef enum { REG_EMPTY, REG_BYTE, REG_SPLIT, REG_MATCH } RegexNodeKind;
+typedef enum { REG_EMPTY, REG_CHAR, REG_CLASS, REG_ANY, REG_SPLIT, REG_MATCH } RegexNodeKind;
+typedef enum { CLASS_RANGES, CLASS_DIGIT, CLASS_WORD, CLASS_SPACE } ClassKind;
 
 typedef struct RegexNode {
     RegexNodeKind kind;
-    unsigned char lo;
-    unsigned char hi;
+    uint32_t ch;
+    size_t range_start;
+    size_t range_count;
+    ClassKind class_kind;
     bool negated;
     size_t out1;
     size_t out2;
 } RegexNode;
-
-typedef struct RegexDfaState {
-    size_t *nfa_states;
-    size_t nfa_count;
-    bool is_match;
-    uint64_t generation;
-    size_t next[256];
-} RegexDfaState;
 
 struct Fragment { size_t start; size_t out; };
 
@@ -37,70 +33,148 @@ typedef struct {
     Regex *regex;
 } Parser;
 
-static void set_error(Regex *regex, const char *message) {
-    snprintf(regex->error, sizeof(regex->error), "%s", message);
-}
-
-static size_t add_node(Regex *regex, RegexNodeKind kind) {
-    if (regex->node_count == regex->node_capacity) {
-        size_t next = regex->node_capacity ? regex->node_capacity * 2 : 16;
-        RegexNode *nodes = realloc(regex->nodes, next * sizeof(*nodes));
-        if (!nodes) return NIL;
-        regex->nodes = nodes;
-        regex->node_capacity = next;
+/* Decode one UTF-8 scalar. Invalid sequences consume one byte and map to
+   U+FFFD, so malformed input cannot stall the search loop. */
+static uint32_t utf8_next(const unsigned char *s, size_t n, size_t *used) {
+    unsigned char a = s[0];
+    *used = 1;
+    if (a < 0x80) return a;
+    if (a >= 0xC2 && a <= 0xDF && n >= 2 && (s[1] & 0xC0) == 0x80) {
+        *used = 2; return ((uint32_t)(a & 0x1F) << 6) | (s[1] & 0x3F);
     }
-    RegexNode *n = &regex->nodes[regex->node_count];
-    n->kind = kind; n->lo = 0; n->hi = 255;
-    n->negated = false; n->out1 = NIL; n->out2 = NIL;
-    return regex->node_count++;
+    if (a >= 0xE0 && a <= 0xEF && n >= 3 && (s[1] & 0xC0) == 0x80 &&
+        (s[2] & 0xC0) == 0x80 && !(a == 0xE0 && s[1] < 0xA0) &&
+        !(a == 0xED && s[1] >= 0xA0)) {
+        *used = 3;
+        return ((uint32_t)(a & 0x0F) << 12) | ((uint32_t)(s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+    }
+    if (a >= 0xF0 && a <= 0xF4 && n >= 4 && (s[1] & 0xC0) == 0x80 &&
+        (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80 &&
+        !(a == 0xF0 && s[1] < 0x90) && !(a == 0xF4 && s[1] >= 0x90)) {
+        *used = 4;
+        return ((uint32_t)(a & 7) << 18) | ((uint32_t)(s[1] & 0x3F) << 12) |
+               ((uint32_t)(s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+    }
+    return 0xFFFD;
 }
 
-static bool patch(Regex *regex, size_t out, size_t target) {
-    RegexNode *n = out == NIL ? NULL : &regex->nodes[out];
-    if (!n) return false;
+static void set_error(Regex *r, const char *message) {
+    snprintf(r->error, sizeof(r->error), "%s", message);
+}
+
+static size_t add_node(Regex *r, RegexNodeKind kind) {
+    if (r->node_count == r->node_capacity) {
+        size_t cap = r->node_capacity ? r->node_capacity * 2 : 32;
+        if (cap < r->node_capacity || cap > SIZE_MAX / sizeof(*r->nodes)) return NIL;
+        RegexNode *nodes = realloc(r->nodes, cap * sizeof(*nodes));
+        if (!nodes) return NIL;
+        r->nodes = nodes;
+        r->node_capacity = cap;
+    }
+    size_t id = r->node_count++;
+    RegexNode *n = &r->nodes[id];
+    memset(n, 0, sizeof(*n));
+    n->kind = kind;
+    n->out1 = n->out2 = NIL;
+    return id;
+}
+
+static bool add_range(Regex *r, uint32_t lo, uint32_t hi) {
+    if (r->range_count == r->range_capacity) {
+        size_t cap = r->range_capacity ? r->range_capacity * 2 : 16;
+        if (cap < r->range_capacity || cap > SIZE_MAX / sizeof(*r->ranges)) return false;
+        RegexRange *ranges = realloc(r->ranges, cap * sizeof(*ranges));
+        if (!ranges) return false;
+        r->ranges = ranges;
+        r->range_capacity = cap;
+    }
+    r->ranges[r->range_count++] = (RegexRange){lo, hi};
+    return true;
+}
+
+static bool patch(Regex *r, size_t out, size_t target) {
+    if (out == NIL || out >= r->node_count) return false;
+    RegexNode *n = &r->nodes[out];
     if (n->out1 == NIL) { n->out1 = target; return true; }
     if (n->out2 == NIL) { n->out2 = target; return true; }
     return false;
+}
+
+static uint32_t pattern_scalar(Parser *p) {
+    size_t used;
+    uint32_t cp = utf8_next(p->pattern + p->position, p->length - p->position, &used);
+    p->position += used;
+    return cp;
+}
+
+static uint32_t escaped_scalar(Parser *p, bool *special) {
+    uint32_t cp = pattern_scalar(p);
+    *special = true;
+    switch (cp) {
+        case 'n': return '\n'; case 'r': return '\r'; case 't': return '\t';
+        case 'd': case 'w': case 's': return cp;
+        default: *special = false; return cp;
+    }
 }
 
 static char peek(Parser *p) {
     return p->position < p->length ? (char)p->pattern[p->position] : '\0';
 }
 
-static unsigned char escape_byte(Parser *p) {
-    unsigned char c = p->pattern[p->position++];
-    switch (c) { case 'n': return '\n'; case 'r': return '\r'; case 't': return '\t';
-                 case 'd': return 'd'; case 'w': return 'w'; case 's': return 's';
-                 default: return c; }
-}
-
 static bool parse_alternation(Parser *p, struct Fragment *out);
+static bool parse_atom(Parser *p, struct Fragment *out);
+
+static bool parse_class_item(Parser *p, uint32_t *cp, ClassKind *special, bool *is_special) {
+    *is_special = false;
+    if (peek(p) == '\\') {
+        ++p->position;
+        if (p->position >= p->length) { set_error(p->regex, "trailing escape in character class"); return false; }
+        bool escaped_special;
+        *cp = escaped_scalar(p, &escaped_special);
+        if (escaped_special && (*cp == 'd' || *cp == 'w' || *cp == 's')) {
+            *special = *cp == 'd' ? CLASS_DIGIT : (*cp == 'w' ? CLASS_WORD : CLASS_SPACE);
+            *is_special = true;
+        }
+        return true;
+    }
+    *cp = pattern_scalar(p);
+    return true;
+}
 
 static bool parse_character_class(Parser *p, struct Fragment *out) {
     ++p->position;
     bool negated = peek(p) == '^';
     if (negated) ++p->position;
-
-    /* Keep a 256-bit character set for ranges and negation; this is more
-       compact and faster than one lo/hi range. */
-    bool set[256] = {0};
+    size_t first = p->regex->range_count;
+    size_t node = add_node(p->regex, REG_CLASS);
+    if (node == NIL) { set_error(p->regex, "out of memory"); return false; }
     bool saw = false;
+    ClassKind combined_special = CLASS_RANGES;
+    bool has_special = false;
+
     while (p->position < p->length && peek(p) != ']') {
-        unsigned char c = p->pattern[p->position++];
-        if (c == '\\' && p->position < p->length) c = escape_byte(p);
-        if (c == 'd') { for (int i = '0'; i <= '9'; ++i) set[i] = true; saw = true; }
-        else if (c == 'w') { for (int i = 0; i < 256; ++i) set[i] = true; saw = true; }
-        else if (c == 's') { for (int i = 9; i <= 13; ++i) set[i] = true; saw = true; }
-        else if (p->position + 1 < p->length && peek(p) == '-' && p->pattern[p->position] == '-') {
-            /* handled below; unreachable compatibility guard */
-        } else if (p->position < p->length && peek(p) == '-' && p->position + 1 < p->length) {
+        uint32_t lo;
+        ClassKind special = CLASS_RANGES;
+        bool is_special;
+        if (!parse_class_item(p, &lo, &special, &is_special)) return false;
+        saw = true;
+        if (is_special) {
+            if (!add_range(p->regex, lo, lo)) { set_error(p->regex, "out of memory"); return false; }
+            combined_special = special;
+            has_special = true;
+            continue;
+        }
+        if (peek(p) == '-' && p->position + 1 < p->length && p->pattern[p->position + 1] != ']') {
             ++p->position;
-            unsigned char end = p->pattern[p->position++];
-            if (c > end) { set_error(p->regex, "invalid character range"); return false; }
-            for (unsigned int i = c; i <= end; ++i) set[i] = true;
-            saw = true;
-        } else {
-            set[c] = true; saw = true;
+            uint32_t hi;
+            bool end_special;
+            ClassKind unused;
+            if (!parse_class_item(p, &hi, &unused, &end_special) || end_special || lo > hi) {
+                set_error(p->regex, "invalid character range"); return false;
+            }
+            if (!add_range(p->regex, lo, hi)) { set_error(p->regex, "out of memory"); return false; }
+        } else if (!add_range(p->regex, lo, lo)) {
+            set_error(p->regex, "out of memory"); return false;
         }
     }
     if (p->position >= p->length || peek(p) != ']') {
@@ -108,37 +182,14 @@ static bool parse_character_class(Parser *p, struct Fragment *out) {
     }
     ++p->position;
     if (!saw) { set_error(p->regex, "empty character class"); return false; }
-
-    /* Store a class as lo/hi plus one of 256 seed ranges. For the DFA cache,
-       common ASCII ranges remain separate byte predicates through set-backed
-       class nodes. */
-    size_t node = add_node(p->regex, REG_BYTE);
-    if (node == NIL) { set_error(p->regex, "out of memory"); return false; }
     RegexNode *n = &p->regex->nodes[node];
     n->negated = negated;
-    n->lo = 0; n->hi = 255;
-
-    if (!negated && saw) {
-        unsigned char lo = 255, hi = 0;
-        bool contiguous = true;
-        for (int i = 0; i < 256; ++i) {
-            if (!set[i]) continue;
-            if (lo == 255) lo = i;
-            hi = i;
-            if (i > 0 && set[i - 1] == false) { /* no-op */ }
-        }
-        n->lo = lo; n->hi = hi;
-        (void)contiguous;
-    }
-    if (negated) n->lo = 0, n->hi = 255;
-
-    /* Preserve full sets through a second 256-byte set stored as lo/hi range
-       metadata is insufficient; attach an exact set in the next allocation? */
+    n->range_start = first;
+    n->range_count = p->regex->range_count - first;
+    n->class_kind = has_special ? combined_special : CLASS_RANGES;
     out->start = node; out->out = node;
     return true;
 }
-
-static bool parse_atom(Parser *p, struct Fragment *out);
 
 static bool parse_atom(Parser *p, struct Fragment *out) {
     if (p->position >= p->length) return false;
@@ -153,52 +204,54 @@ static bool parse_atom(Parser *p, struct Fragment *out) {
     if (c == '[') return parse_character_class(p, out);
     if (c == '.') {
         ++p->position;
-        size_t node = add_node(p->regex, REG_BYTE);
-        RegexNode *n = &p->regex->nodes[node];
-        n->lo = 0; n->hi = 255; n->negated = true; n->lo = '\n'; n->hi = '\n';
-        out->start = node; out->out = node; return true;
+        size_t id = add_node(p->regex, REG_ANY);
+        if (id == NIL) { set_error(p->regex, "out of memory"); return false; }
+        out->start = out->out = id; return true;
     }
+
+    bool special = false;
+    uint32_t cp;
     if (c == '\\') {
         ++p->position;
         if (p->position >= p->length) { set_error(p->regex, "trailing escape"); return false; }
-        c = escape_byte(p);
-        if (c == 'd' || c == 'w' || c == 's') {
-            size_t node = add_node(p->regex, REG_BYTE);
-            RegexNode *n = &p->regex->nodes[node];
-            n->lo = 0; n->hi = 255; n->negated = false;
-            if (c == 'd') n->lo = '0', n->hi = '9';
-            if (c == 'w') n->lo = 0, n->hi = 255, n->negated = true;
-            if (c == 's') n->lo = 9, n->hi = 13;
-            out->start = node; out->out = node; return true;
+        cp = escaped_scalar(p, &special);
+        if (special && (cp == 'd' || cp == 'w' || cp == 's')) {
+            size_t id = add_node(p->regex, REG_CLASS);
+            if (id == NIL) { set_error(p->regex, "out of memory"); return false; }
+            p->regex->nodes[id].class_kind = cp == 'd' ? CLASS_DIGIT : (cp == 'w' ? CLASS_WORD : CLASS_SPACE);
+            out->start = out->out = id; return true;
         }
-    } else ++p->position;
+    } else cp = pattern_scalar(p);
 
-    if (c == '^' || c == '$' || c == '*' || c == '+' || c == '?' || c == ')' || c == '|') {
+    if (cp == '^' || cp == '$' || cp == '*' || cp == '+' || cp == '?' || cp == ')' || cp == '|') {
         set_error(p->regex, "unexpected regex operator"); return false;
     }
-    size_t node = add_node(p->regex, REG_BYTE);
-    RegexNode *n = &p->regex->nodes[node];
-    n->lo = c; n->hi = c; n->negated = false;
-    out->start = node; out->out = node;
+    size_t id = add_node(p->regex, REG_CHAR);
+    if (id == NIL) { set_error(p->regex, "out of memory"); return false; }
+    p->regex->nodes[id].ch = cp;
+    out->start = out->out = id;
     return true;
 }
 
 static bool parse_repetition(Parser *p, struct Fragment *out) {
     if (!parse_atom(p, out)) return false;
-    if (peek(p) == '*') {
-        ++p->position; size_t split = add_node(p->regex, REG_SPLIT);
-        patch(p->regex, out->out, split);
-        p->regex->nodes[split].out1 = out->start; p->regex->nodes[split].out2 = NIL;
-        out->start = split; out->out = split;
-    } else if (peek(p) == '+') {
-        ++p->position; size_t split = add_node(p->regex, REG_SPLIT);
-        patch(p->regex, out->out, split);
-        p->regex->nodes[split].out1 = out->start; p->regex->nodes[split].out2 = NIL;
-        out->out = split;
-    } else if (peek(p) == '?') {
-        ++p->position; size_t split = add_node(p->regex, REG_SPLIT);
-        p->regex->nodes[split].out1 = out->start; p->regex->nodes[split].out2 = NIL;
-        out->start = split;
+    if (peek(p) == '*' || peek(p) == '+' || peek(p) == '?') {
+        char quantifier = peek(p++);
+        size_t split = add_node(p->regex, REG_SPLIT);
+        if (split == NIL) { set_error(p->regex, "out of memory"); return false; }
+        RegexNode *n = &p->regex->nodes[split];
+        n->out1 = out->start;
+        if (quantifier == '*') {
+            if (!patch(p->regex, out->out, split)) return false;
+            out->start = split; out->out = split;
+        } else if (quantifier == '+') {
+            if (!patch(p->regex, out->out, split)) return false;
+            out->out = split;
+        } else {
+            n->out2 = NIL;
+            out->start = split;
+            out->out = split;
+        }
     }
     return true;
 }
@@ -208,7 +261,8 @@ static bool parse_concatenation(Parser *p, struct Fragment *out) {
     while (p->position < p->length && peek(p) != ')' && peek(p) != '|') {
         struct Fragment next;
         if (!parse_repetition(p, &next)) return false;
-        patch(p->regex, out->out, next.start); out->out = next.out;
+        if (!patch(p->regex, out->out, next.start)) return false;
+        out->out = next.out;
     }
     return true;
 }
@@ -216,184 +270,132 @@ static bool parse_concatenation(Parser *p, struct Fragment *out) {
 static bool parse_alternation(Parser *p, struct Fragment *out) {
     if (!parse_concatenation(p, out)) return false;
     while (peek(p) == '|') {
-        ++p->position; struct Fragment right;
+        ++p->position;
+        struct Fragment right;
         if (!parse_concatenation(p, &right)) return false;
         size_t split = add_node(p->regex, REG_SPLIT);
-        p->regex->nodes[split].out1 = out->start; p->regex->nodes[split].out2 = right.start;
         size_t join = add_node(p->regex, REG_EMPTY);
-        patch(p->regex, out->out, join); patch(p->regex, right.out, join);
+        if (split == NIL || join == NIL) { set_error(p->regex, "out of memory"); return false; }
+        p->regex->nodes[split].out1 = out->start;
+        p->regex->nodes[split].out2 = right.start;
+        if (!patch(p->regex, out->out, join) || !patch(p->regex, right.out, join)) return false;
         out->start = split; out->out = join;
     }
     return true;
 }
 
-static bool node_matches(const Regex *regex, const RegexNode *node, unsigned char c) {
-    unsigned char value = regex->ignore_case ? tolower(c) : c;
-    unsigned char lo = regex->ignore_case ? tolower(node->lo) : node->lo;
-    unsigned char hi = regex->ignore_case ? tolower(node->hi) : node->hi;
-    bool inside = value >= lo && value <= hi;
-    return node->negated ? !inside : inside;
+static wint_t fold_scalar(uint32_t cp) {
+    if (cp > (uint32_t)WCHAR_MAX) return (wint_t)cp;
+    return towlower((wint_t)cp);
 }
 
-static void add_closure(const Regex *regex, size_t *states, size_t *count, size_t *seen_generation,
-                        uint64_t generation, size_t state) {
-    if (state == NIL) return;
-    if (seen_generation[state] == generation) return;
-    seen_generation[state] = generation;
-    const RegexNode *n = &regex->nodes[state];
-    if (n->kind == REG_SPLIT) {
-        add_closure(regex, states, count, seen_generation, generation, n->out1);
-        add_closure(regex, states, count, seen_generation, generation, n->out2);
-    } else if (n->kind == REG_EMPTY) {
-        add_closure(regex, states, count, seen_generation, generation, n->out1);
-    } else states[(*count)++] = state;
-}
-
-static size_t dfa_get_state(Regex *regex, const size_t *states, size_t count,
-                            size_t *seen_generation, size_t *scratch,
-                            uint64_t generation, unsigned char byte) {
-    size_t *set = scratch;
-    size_t set_count = 0;
-    for (size_t i = 0; i < count; ++i) {
-        const RegexNode *n = &regex->nodes[states[i]];
-        if (n->kind == REG_BYTE && node_matches(regex, n, byte))
-            add_closure(regex, set, &set_count, seen_generation, generation, n->out1);
+static bool in_class(const Regex *r, const RegexNode *n, uint32_t cp) {
+    bool found = false;
+    if (n->class_kind == CLASS_DIGIT) {
+        found = cp <= (uint32_t)WCHAR_MAX && iswdigit((wint_t)cp) != 0;
+    } else if (n->class_kind == CLASS_WORD) {
+        found = cp == '_' || (cp <= (uint32_t)WCHAR_MAX && iswalnum((wint_t)cp) != 0);
+    } else if (n->class_kind == CLASS_SPACE) {
+        found = cp <= (uint32_t)WCHAR_MAX && iswspace((wint_t)cp) != 0;
     }
-    if (!set_count) return NIL;
-
-    for (size_t i = 0; i < regex->dfa_count; ++i) {
-        RegexDfaState *s = &regex->dfa_states[i];
-        if (s->nfa_count != set_count) continue;
-        bool equal = true;
-        for (size_t j = 0; j < set_count; ++j) {
-            if (s->nfa_states[j] != set[j]) { equal = false; break; }
-        }
-        if (equal) return i;
-    }
-
-    if (regex->dfa_count >= DFA_MAX_STATES) {
-        for (size_t i = 0; i < regex->dfa_count; ++i) {
-            RegexDfaState *s = &regex->dfa_states[i];
-            free(s->nfa_states);
-        }
-        regex->dfa_count = 0;
-    }
-    if (regex->dfa_count == regex->dfa_capacity) {
-        size_t cap = regex->dfa_capacity ? regex->dfa_capacity * 2 : DFA_INITIAL_STATES;
-        if (cap > DFA_MAX_STATES) cap = DFA_MAX_STATES;
-        RegexDfaState *states_table = realloc(regex->dfa_states, cap * sizeof(*states_table));
-        if (!states_table) return NIL;
-        regex->dfa_states = states_table; regex->dfa_capacity = cap;
-    }
-
-    RegexDfaState *s = &regex->dfa_states[regex->dfa_count];
-    s->nfa_states = malloc(set_count * sizeof(*set));
-    if (!s->nfa_states) return NIL;
-    memcpy(s->nfa_states, set, set_count * sizeof(*set));
-    s->nfa_count = set_count; s->is_match = false; s->generation = generation;
-    for (size_t i = 0; i < set_count; ++i)
-        if (regex->nodes[s->nfa_states[i]].kind == REG_MATCH) s->is_match = true;
-    for (size_t i = 0; i < 256; ++i) s->next[i] = NIL;
-    return regex->dfa_count++;
-}
-
-bool regex_compile(Regex *regex, const unsigned char *pattern, size_t length, bool ignore_case) {
-    memset(regex, 0, sizeof(*regex));
-    regex->ignore_case = ignore_case;
-    if (!length) { set_error(regex, "empty pattern"); return false; }
-    Parser p = { pattern, length, 0, regex };
-    struct Fragment fragment;
-    if (!parse_alternation(&p, &fragment) || p.position != length) {
-        if (!regex->error[0]) set_error(regex, "invalid pattern"); return false;
-    }
-    size_t match = add_node(regex, REG_MATCH);
-    if (match == NIL) { set_error(regex, "out of memory"); return false; }
-    patch(regex, fragment.out, match);
-    regex->start = fragment.start;
-    return true;
-}
-
-void regex_free(Regex *regex) {
-    for (size_t i = 0; i < regex->dfa_count; ++i) free(regex->dfa_states[i].nfa_states);
-    free(regex->dfa_states);
-    free(regex->nodes);
-    memset(regex, 0, sizeof(*regex));
-}
-
-bool regex_search(const Regex *regex, const unsigned char *text, size_t length, RegexMatch *match) {
-    Regex *mutable = (Regex *)regex;
-    size_t *seen_generation = calloc(regex->node_count + 1, sizeof(*seen_generation));
-    size_t *start_states = malloc(regex->node_count * sizeof(*start_states));
-    size_t *scratch = malloc(regex->node_count * sizeof(*scratch));
-    if (!seen_generation || !start_states || !scratch) {
-        free(seen_generation); free(start_states); free(scratch); return false;
-    }
-
-    uint64_t generation = ++mutable->cache_generation;
-    if (!generation) {
-        generation = mutable->cache_generation = 1;
-        for (size_t i = 0; i < mutable->dfa_count; ++i) mutable->dfa_states[i].generation = 0;
-    }
-
-    size_t start_count = 0;
-    add_closure(regex, start_states, &start_count, seen_generation, generation, regex->start);
-
-    size_t active = NIL;
-    RegexDfaState seed;
-    memset(&seed, 0, sizeof(seed));
-    seed.nfa_states = start_states; seed.nfa_count = start_count;
-
-    size_t seed_index = NIL;
-    for (size_t i = 0; i < regex->dfa_count; ++i) {
-        RegexDfaState *s = &regex->dfa_states[i];
-        if (s->nfa_count == start_count) {
-            bool equal = true;
-            for (size_t j = 0; j < start_count; ++j)
-                if (s->nfa_states[j] != start_states[j]) { equal = false; break; }
-            if (equal) { seed_index = i; break; }
-        }
-    }
-    if (seed_index == NIL) {
-        /* Seed state is allocated as a normal cached DFA state. */
-        seed_index = dfa_get_state(mutable, start_states, start_count, seen_generation, scratch,
-                                   generation, 0);
-    }
-
-    active = seed_index;
-    size_t match_begin = SIZE_MAX;
-    size_t best_end = SIZE_MAX;
-
-    for (size_t pos = 0; pos < length; ++pos) {
-        if (active == NIL) {
-            /* Restart unanchored search at this position. */
-            generation++;
-            memset(seen_generation, 0, (regex->node_count + 1) * sizeof(*seen_generation));
-            start_count = 0;
-            add_closure(regex, start_states, &start_count, seen_generation, generation, regex->start);
-            active = dfa_get_state(mutable, start_states, start_count, seen_generation, scratch,
-                                   generation, text[pos]);
-            if (active == NIL) continue;
-            match_begin = pos;
-        }
-
-        RegexDfaState *state = &mutable->dfa_states[active];
-        if (state->next[text[pos]] == NIL)
-            state->next[text[pos]] = dfa_get_state(mutable, state->nfa_states, state->nfa_count,
-                                                   seen_generation, scratch, generation, text[pos]);
-        active = state->next[text[pos]];
-        if (active != NIL) {
-            if (mutable->dfa_states[active].is_match) {
-                best_end = pos + 1;
-                if (match_begin == SIZE_MAX) match_begin = pos;
-                if (match) match->begin = match_begin, match->end = best_end;
+    for (size_t i = 0; i < n->range_count; ++i) {
+        RegexRange range = r->ranges[n->range_start + i];
+        if (cp >= range.lo && cp <= range.hi) found = true;
+        if (r->ignore_case) {
+            uint32_t lower = (uint32_t)fold_scalar(cp);
+            if (lower >= range.lo && lower <= range.hi) found = true;
+            if (cp <= (uint32_t)WCHAR_MAX) {
+                uint32_t upper = (uint32_t)towupper((wint_t)cp);
+                if (upper >= range.lo && upper <= range.hi) found = true;
             }
         }
     }
-
-    free(seen_generation); free(start_states); free(scratch);
-    return best_end != SIZE_MAX;
+    return n->negated ? !found : found;
 }
 
-const char *regex_error_message(const Regex *regex) {
-    return regex->error[0] ? regex->error : "unknown regex error";
+static bool node_matches(const Regex *r, const RegexNode *n, uint32_t cp) {
+    if (n->kind == REG_ANY) return cp != '\n';
+    if (n->kind == REG_CLASS) return in_class(r, n, cp);
+    if (n->kind == REG_CHAR) {
+        if (cp == n->ch) return true;
+        return r->ignore_case && fold_scalar(cp) == fold_scalar(n->ch);
+    }
+    return false;
+}
+
+/* Epsilon closure stores the earliest start byte offset for each NFA node.
+   Revisit a node only if a better (earlier) start reaches it. */
+static void add_closure(const Regex *r, size_t state, size_t start, size_t *starts) {
+    if (state == NIL || state >= r->node_count || start >= starts[state]) return;
+    starts[state] = start;
+    const RegexNode *n = &r->nodes[state];
+    if (n->kind == REG_SPLIT) {
+        add_closure(r, n->out1, start, starts);
+        add_closure(r, n->out2, start, starts);
+    } else if (n->kind == REG_EMPTY) {
+        add_closure(r, n->out1, start, starts);
+    }
+}
+
+bool regex_compile(Regex *r, const unsigned char *pattern, size_t length, bool ignore_case) {
+    memset(r, 0, sizeof(*r));
+    r->ignore_case = ignore_case;
+    if (!length) { set_error(r, "empty pattern"); return false; }
+    Parser p = {pattern, length, 0, r};
+    struct Fragment f;
+    if (!parse_alternation(&p, &f) || p.position != length) {
+        if (!r->error[0]) set_error(r, "invalid pattern");
+        regex_free(r);
+        return false;
+    }
+    size_t match_id = add_node(r, REG_MATCH);
+    if (match_id == NIL || !patch(r, f.out, match_id)) {
+        set_error(r, "out of memory");
+        regex_free(r);
+        return false;
+    }
+    r->start = f.start;
+    return true;
+}
+
+void regex_free(Regex *r) {
+    free(r->nodes);
+    free(r->ranges);
+    r->nodes = NULL; r->ranges = NULL;
+    r->node_count = r->node_capacity = r->range_count = r->range_capacity = 0;
+}
+
+bool regex_search(const Regex *r, const unsigned char *text, size_t length, RegexMatch *match) {
+    if (!r->node_count) return false;
+    size_t *current = malloc(r->node_count * sizeof(*current));
+    size_t *next = malloc(r->node_count * sizeof(*next));
+    if (!current || !next) { free(current); free(next); return false; }
+    for (size_t i = 0; i < r->node_count; ++i) current[i] = next[i] = SIZE_MAX;
+
+    size_t pos = 0;
+    for (;;) {
+        add_closure(r, r->start, pos, current);
+        for (size_t i = 0; i < r->node_count; ++i) {
+            if (r->nodes[i].kind == REG_MATCH && current[i] != SIZE_MAX) {
+                if (match) { match->begin = current[i]; match->end = pos; }
+                free(current); free(next); return true;
+            }
+        }
+        if (pos >= length) break;
+        size_t used;
+        uint32_t cp = utf8_next(text + pos, length - pos, &used);
+        for (size_t i = 0; i < r->node_count; ++i) {
+            if (current[i] != SIZE_MAX && node_matches(r, &r->nodes[i], cp))
+                add_closure(r, r->nodes[i].out1, current[i], next);
+        }
+        size_t *tmp = current; current = next; next = tmp;
+        for (size_t i = 0; i < r->node_count; ++i) next[i] = SIZE_MAX;
+        pos += used;
+    }
+    free(current); free(next);
+    return false;
+}
+
+const char *regex_error_message(const Regex *r) {
+    return r->error[0] ? r->error : "unknown regex error";
 }

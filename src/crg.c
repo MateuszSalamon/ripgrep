@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fnmatch.h>
 #include <getopt.h>
+#include <locale.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,16 +15,9 @@
 
 typedef struct {
     Regex regex;
-    bool show_line_number;
-    bool ignore_case;
-    bool invert_match;
-    bool list_files;
-    bool count_matches;
-    bool include_hidden;
+    bool show_line_number, ignore_case, invert_match, list_files, count_matches;
+    bool include_hidden, matched_any, had_error, show_filename;
     const char *glob;
-    bool matched_any;
-    bool had_error;
-    bool show_filename;
 } Options;
 
 static void usage(FILE *out) {
@@ -32,13 +26,13 @@ static void usage(FILE *out) {
         "Search files recursively using the crg C regex engine.\n\n"
         "Options:\n"
         "  -n, --line-number   Print line numbers\n"
-        "  -i, --ignore-case    Case-insensitive matching\n"
-        "  -v, --invert-match   Select non-matching lines\n"
+        "  -i, --ignore-case  Case-insensitive Unicode matching (locale-dependent)\n"
+        "  -v, --invert-match Select non-matching lines\n"
         "  -l, --files-with-matches  Print matching files only\n"
-        "  -c, --count          Print matching line count per file\n"
-        "  -g, --glob GLOB      Search matching paths only\n"
-        "      --hidden         Include hidden entries\n"
-        "  -h, --help           Show this help\n");
+        "  -c, --count        Print matching line count per file\n"
+        "  -g, --glob GLOB    Search matching paths only\n"
+        "      --hidden       Include hidden entries\n"
+        "  -h, --help         Show this help\n");
 }
 
 static bool is_hidden_name(const char *name) {
@@ -52,8 +46,8 @@ static bool path_matches_glob(const char *path, const char *pattern) {
     return fnmatch(pattern, base ? base + 1 : path, 0) == 0;
 }
 
-static bool line_matches(Options *opts, const char *line) {
-    bool found = regex_search(&opts->regex, (const unsigned char *)line, strlen(line), NULL);
+static bool line_matches(Options *opts, const char *line, size_t length) {
+    bool found = regex_search(&opts->regex, (const unsigned char *)line, length, NULL);
     return opts->invert_match ? !found : found;
 }
 
@@ -63,35 +57,24 @@ static void report_error(Options *opts, const char *path) {
 }
 
 static void search_file(Options *opts, const char *path, FILE *stream, bool close_stream) {
-    if (!path_matches_glob(path, opts->glob)) {
-        if (close_stream) fclose(stream);
-        return;
-    }
+    if (!path_matches_glob(path, opts->glob)) { if (close_stream) fclose(stream); return; }
     char *line = NULL;
-    size_t capacity = 0;
+    size_t capacity = 0, line_number = 0, match_count = 0;
     ssize_t length;
-    size_t line_number = 0, match_count = 0;
     bool file_has_match = false;
-
     while ((length = getline(&line, &capacity, stream)) != -1) {
-        (void)length;
         ++line_number;
-        if (!line_matches(opts, line)) continue;
-        file_has_match = true;
-        opts->matched_any = true;
-        ++match_count;
+        if (!line_matches(opts, line, (size_t)length)) continue;
+        file_has_match = true; opts->matched_any = true; ++match_count;
         if (opts->list_files) break;
         if (!opts->count_matches) {
             if (opts->show_filename) printf("%s:", path);
             if (opts->show_line_number) printf("%zu:", line_number);
-            fputs(line, stdout);
-            if (line[0] == '\0' || line[strlen(line) - 1] != '\n') putchar('\n');
+            fwrite(line, 1, (size_t)length, stdout);
+            if (!length || line[length - 1] != '\n') putchar('\n');
         }
     }
-    if (ferror(stream)) {
-        errno = EIO;
-        report_error(opts, path);
-    }
+    if (ferror(stream)) { errno = EIO; report_error(opts, path); }
     if (opts->list_files && file_has_match) printf("%s\n", path);
     if (opts->count_matches) {
         if (opts->show_filename) printf("%s:", path);
@@ -113,12 +96,10 @@ static void walk_path(Options *opts, const char *path) {
             if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
             if (!opts->include_hidden && is_hidden_name(entry->d_name)) continue;
             char child[PATH_CAP];
-            int written = snprintf(child, sizeof(child), "%s%s%s", path,
-                                   path[strlen(path) - 1] == '/' ? "" : "/", entry->d_name);
-            if (written < 0 || (size_t)written >= sizeof(child)) {
-                fprintf(stderr, "crg: path too long: %s/%s\n", path, entry->d_name);
-                opts->had_error = true;
-            } else walk_path(opts, child);
+            int n = snprintf(child, sizeof(child), "%s%s%s", path,
+                             path[strlen(path) - 1] == '/' ? "" : "/", entry->d_name);
+            if (n < 0 || (size_t)n >= sizeof(child)) { fprintf(stderr, "crg: path too long: %s/%s\n", path, entry->d_name); opts->had_error = true; }
+            else walk_path(opts, child);
         }
         if (closedir(dir) != 0) report_error(opts, path);
     } else if (S_ISREG(st.st_mode)) {
@@ -129,6 +110,7 @@ static void walk_path(Options *opts, const char *path) {
 }
 
 int main(int argc, char **argv) {
+    (void)setlocale(LC_CTYPE, "");
     Options opts = {0};
     static const struct option long_options[] = {
         {"line-number", no_argument, NULL, 'n'}, {"ignore-case", no_argument, NULL, 'i'},
@@ -151,19 +133,15 @@ int main(int argc, char **argv) {
         }
     }
     if (optind >= argc) { usage(stderr); return 2; }
-
     const char *pattern = argv[optind++];
     if (!regex_compile(&opts.regex, (const unsigned char *)pattern, strlen(pattern), opts.ignore_case)) {
         fprintf(stderr, "crg: invalid pattern: %s\n", regex_error_message(&opts.regex));
-        return 2;
+        regex_free(&opts.regex); return 2;
     }
-
-    int path_count = argc - optind;
-    if (!path_count) {
-        opts.show_filename = false;
-        search_file(&opts, "(standard input)", stdin, false);
-    } else {
-        opts.show_filename = path_count > 1;
+    int count = argc - optind;
+    if (!count) search_file(&opts, "(standard input)", stdin, false);
+    else {
+        opts.show_filename = count > 1;
         for (int i = optind; i < argc; ++i) {
             if (!strcmp(argv[i], "-")) search_file(&opts, "(standard input)", stdin, false);
             else {
