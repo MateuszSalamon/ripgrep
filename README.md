@@ -1,16 +1,30 @@
-# crg — a small recursive search tool in C
+# crg — C recursive search
 
-`crg` is a compact C implementation of a subset of ripgrep's command-line behavior. It is an independent starting point for a C port, not a feature-complete replacement for ripgrep. It uses POSIX extended regular expressions and recursively searches regular files.
+`crg` is a compact recursive-search utility in C. It now has an independent Thompson-style NFA regex implementation rather than POSIX `regex.h`.
 
-## Build
+## Engine
+
+`src/regex_engine.c` implements a Thompson-style byte NFA with epsilon closure, alternation, concatenation, repetition (`* + ?`), `.`, character classes, escapes, grouping, and case-insensitive matching.
+
+Supported regex syntax:
+
+- Literals
+- `.` (except newline)
+- `[abc]`, `[a-z]`, `[^a-z]`
+- `\d`, `\w`, `\s`
+- `|`, `(...)`
+- `*`, `+`, `?`
+
+This is not a C port of ripgrep's Rust `regex-automata` engine. It is a small, linear-time Thompson NFA engine for a grep-style utility. It does not implement Unicode classes, look-around, backreferences, lazy quantifiers, `{m,n}` repetition, anchors, or ripgrep's literal accelerator/ignore/building pipeline.
+
+## Build and test
 
 ```sh
 make
+make test
 ```
 
-This requires a POSIX environment with a C compiler, `getline`, `regex.h`, and `getopt_long`.
-
-## Examples
+## Usage
 
 ```sh
 ./crg 'TODO' src/
@@ -19,8 +33,4 @@ This requires a POSIX environment with a C compiler, `getline`, `regex.h`, and `
 ./crg -c 'needle' file.txt
 ```
 
-With no path argument, `crg` reads standard input. Directories are traversed recursively. Hidden entries are skipped unless `--hidden` is specified; symbolic links are not followed. `-g` accepts a shell-style glob and checks both the relative search path and its basename.
-
-Supported options: `-n`/`--line-number`, `-i`/`--ignore-case`, `-v`/`--invert-match`, `-l`/`--files-with-matches`, `-c`/`--count`, `-g`/`--glob`, and `--hidden`.
-
-This first implementation does not include ripgrep's ignore-file/gitignore behavior, Unicode-aware regex engine, binary-file detection, parallel search, or full CLI compatibility.
+With no path argument, `crg` reads standard input. Hidden entries are skipped unless `--hidden` is used, and symbolic links are not followed.
