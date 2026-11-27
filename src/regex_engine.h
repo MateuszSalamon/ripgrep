@@ -18,6 +18,12 @@ typedef struct {
     size_t start;
     bool ignore_case;
     char error[CRG_REGEX_ERROR_SIZE];
+
+    /* Cached, on-the-fly DFA state table. */
+    struct RegexDfaState *dfa_states;
+    size_t dfa_count;
+    size_t dfa_capacity;
+    uint64_t cache_generation;
 } Regex;
 
 typedef struct {
